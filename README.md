@@ -19,8 +19,6 @@
 
 <p align="center"><b>English</b> <a href="README.ru.md">Русский</a> <a href="README.zh.md">中文</a></p>
 
-<p align="center"><sub>English is the default README language. Other languages can be picked above.</sub></p>
-
 CoinRoute is a static site: `index.html`, styles, a few scripts and no build step. You paste a note
 with amounts, rates and fees, the model returns JSON through an OpenAI-compatible, Anthropic
 (Claude), Google Gemini or OpenAI Responses API, and the page turns it into an interactive

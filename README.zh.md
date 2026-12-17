@@ -19,8 +19,6 @@
 
 <p align="center"><a href="README.md">English</a> <a href="README.ru.md">Русский</a> <b>中文</b></p>
 
-<p align="center"><sub>README 默认使用英文；可在上方选择其他语言。</sub></p>
-
 CoinRoute 是一个不需要构建的静态网站：`index.html`、样式、几个脚本，没有其他依赖。用户粘贴一段
 包含金额、汇率和手续费的笔记，模型通过兼容 OpenAI 的 API、Anthropic（Claude）、Google Gemini
 或 OpenAI Responses 返回 JSON，页面据此生成可交互的计算。
