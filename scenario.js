@@ -415,8 +415,8 @@
     return Number((Math.ceil(x / m) * m).toPrecision(6));
   }
 
-  function uniqueShort(routes, base) {
-    const b = s(base) || 'Option';
+  function uniqueShort(routes, base, fallback) {
+    const b = s(base) || s(fallback) || 'Option';
     const has = (x) => (routes || []).some((r) => up(r.short) === up(x));
     if (!has(b)) return b;
     for (let n = 2; n < 100; n++) {

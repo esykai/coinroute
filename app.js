@@ -213,7 +213,48 @@
   // Plain number for <input> values: no grouping separators, dot as the decimal separator.
   function fmtInput(n) {
     if (typeof n !== 'number' || !isFinite(n)) return '';
-    return String(Math.round(n * 1e6) / 1e6);
+    const rounded = Math.round(n * 1e6) / 1e6;
+    if (rounded === 0 && n !== 0) return String(Number(n.toPrecision(12)));
+    return String(rounded);
+  }
+  // Parse a number typed into an input; separators depend on the interface language.
+  function parseInput(v) {
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    let str = String(v == null ? '' : v).trim().replace(/[\s\u00a0\u202f]+/g, '');
+    if (!str) return null;
+    str = str.replace(/[\u2212\u2013]/g, '-');
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)e[+-]?\d+$/i.test(str)) {
+      const e = Number(str);
+      return isFinite(e) ? e : null;
+    }
+    const ru = state && state.lang === 'ru';
+    let sign = '';
+    if (/^[+-]/.test(str)) { sign = str[0]; str = str.slice(1); }
+    if (!/^[\d.,]+$/.test(str)) return null;
+    const dots = (str.match(/\./g) || []).length;
+    const commas = (str.match(/,/g) || []).length;
+    let norm;
+    if (dots && commas) {
+      // Both separators present: the rightmost one is the decimal point, the other groups digits.
+      if (str.lastIndexOf(',') > str.lastIndexOf('.')) norm = str.replace(/\./g, '').replace(/,/g, '.');
+      else norm = str.replace(/,/g, '');
+    } else if (commas) {
+      if (/^\d{1,3}(,\d{3})+$/.test(str) && (ru ? commas > 1 : true)) {
+        norm = str.replace(/,/g, '');
+      } else if (commas === 1) {
+        norm = str.replace(',', '.');
+      } else {
+        norm = str.replace(/,/g, '');
+      }
+    } else if (dots > 1) {
+      if (/^\d{1,3}(\.\d{3})+$/.test(str)) norm = str.replace(/\./g, '');
+      else return null;
+    } else {
+      norm = str;
+    }
+    if (!/^(?:\d+\.?\d*|\.\d+)$/.test(norm)) return null;
+    const n = Number(sign + norm);
+    return isFinite(n) ? n : null;
   }
   // Money amounts: up to 2 decimals while the value is >= 1.
   function fmtAmt(n) {
@@ -313,11 +354,13 @@
     abort: null,
     lastNote: '',
     current: null,      // { note, data, ctx, ts, scenario? }
+    lastError: null,    // last failed request, redrawn when the interface language changes
     scenario: null,     // live editable scenario
     comp: null,         // last scenario calculation
     models: [{ id: DEFAULT_SETTINGS.model, ctx: null }],
     modelsLoading: false,
     modelsError: null,
+    modelsAbort: null,  // AbortController of the running model-list request
     history: [],
   };
 
@@ -420,6 +463,17 @@
     }
   }
 
+  // Error whose text is rebuilt in the current interface language when the card is redrawn.
+  function appError(key, vars, extra) {
+    return new AppError(t(key, vars), Object.assign({ i18nKey: key, i18nVars: vars || null }, extra || {}));
+  }
+
+  function errorText(err) {
+    if (err && err.i18nKey) return t(err.i18nKey, err.i18nVars) + (err.i18nSuffix || '');
+    if (err instanceof AppError) return err.message || t('err_unknown');
+    return friendlyError(err);
+  }
+
   function extractError(err) {
     if (!err) return '';
     if (typeof err === 'string') return err;
@@ -436,15 +490,16 @@
     } catch (_) {
       detail = String(text || '').trim().slice(0, 300);
     }
-    let msg;
-    if (status === 401 || status === 403) msg = t('err_401');
-    else if (status === 404) msg = t('err_404');
-    else if (status === 429) msg = t('err_429');
-    else if (status === 400) msg = t('err_400');
-    else if (status >= 500) msg = t('err_5xx', { status });
-    else msg = t('err_status', { status });
-    if (detail && !/^HTTP\s+\d+/i.test(detail)) msg += `\n${detail.slice(0, 400)}`;
-    const err = new AppError(msg, { status, raw: text });
+    let key, vars;
+    if (status === 401 || status === 403) key = 'err_401';
+    else if (status === 404) key = 'err_404';
+    else if (status === 429) key = 'err_429';
+    else if (status === 400) key = 'err_400';
+    else if (status >= 500) { key = 'err_5xx'; vars = { status }; }
+    else { key = 'err_status'; vars = { status }; }
+    const suffix = detail && !/^HTTP\s+\d+/i.test(detail) ? `\n${detail.slice(0, 400)}` : '';
+    const msg = t(key, vars) + suffix;
+    const err = new AppError(msg, { status, raw: text, i18nKey: key, i18nVars: vars || null, i18nSuffix: suffix });
     if (status === 429 || status >= 500) err.retryable = true;
     return err;
   }
@@ -455,12 +510,12 @@
   function serverError(message, raw) {
     const text = String(message || '');
     if (CONN_ERR_RE.test(text) || /incomplete|internal_server_error/i.test(text)) {
-      return new AppError(t('err_conn_retry'), { raw, retryable: true });
+      return appError('err_conn_retry', null, { raw, retryable: true });
     }
     if (/rate.?limit|too many requests/i.test(text)) {
-      return new AppError(t('err_rate'), { raw, retryable: true });
+      return appError('err_rate', null, { raw, retryable: true });
     }
-    return new AppError(t('err_server', { msg: text.slice(0, 300) || t('err_unknown_word') }), { raw, retryable: true });
+    return appError('err_server', { msg: text.slice(0, 300) || t('err_unknown_word') }, { raw, retryable: true });
   }
 
   function isRetryableError(err) {
@@ -1780,6 +1835,7 @@
       timer: null,
       raf: 0,
       reasonBuf: '',
+      titleKey: 'think_analyzing',
       contentStarted: false,
       tokShown: 0,
       titleEl: document.getElementById('thinkTitle'),
@@ -1811,9 +1867,21 @@
     if (!think) return;
     if (!think.contentStarted) {
       think.contentStarted = true;
+      think.titleKey = 'think_forming';
       if (think.titleEl) think.titleEl.innerHTML = `${esc(t('think_forming'))}<span class="dots"><i>.</i><i>.</i><i>.</i></span>`;
     }
     scheduleThinkFlush();
+  }
+
+  // Redraw the visible thinking card in the new language without restarting its timer.
+  function refreshThinkingLabels() {
+    if (!think) return;
+    if (think.titleEl && think.titleKey) {
+      think.titleEl.innerHTML = `${esc(t(think.titleKey))}<span class="dots"><i>.</i><i>.</i><i>.</i></span>`;
+    }
+    const stopBtn = els.results.querySelector('.thinking [data-action="stop"]');
+    if (stopBtn) stopBtn.innerHTML = `${icon('stop', 12)}${esc(t('think_stop'))}`;
+    if (think.reasonTextEl) think.reasonTextEl.dataset.label = t('think_reason');
   }
 
   function scheduleThinkFlush() {
@@ -1862,7 +1930,7 @@
   // ---------------------------------------------------------------------------
 
   async function askModel(note, signal, hooks) {
-    if (!hasApiConfig()) throw new AppError(t('err_need_config'));
+    if (!hasApiConfig()) throw appError('err_need_config');
     if (!P) throw new Error('providers.js is not loaded');
     const provider = P.normalizeProvider(settings.provider);
     const level = REASONING_LEVELS.some((r) => r.id === settings.reasoning) ? settings.reasoning : 'low';
@@ -1875,26 +1943,30 @@
     };
     const system = buildSystemPrompt();
 
-    // First the selected reasoning level; if the provider rejects the parameter, retry without it.
+    // First the selected reasoning level; if the provider rejects optional parameters (reasoning
+    // settings, token limits, temperature, usage options), retry with fewer of them.
     const variants = ['requested', 'plain', 'minimal'];
+    const seenBodies = new Set();
     let res = null;
     let lastErr = null;
     for (let vi = 0; vi < variants.length; vi++) {
       const req = P.buildRequest(provider, opts, variants[vi], system, note);
+      const bodyKey = JSON.stringify(req.body);
+      if (seenBodies.has(bodyKey)) continue;
+      seenBodies.add(bodyKey);
       res = await fetch(req.url, {
         method: 'POST',
         headers: req.headers,
-        body: JSON.stringify(req.body),
+        body: bodyKey,
         signal,
       });
       if (res.ok) break;
       const text = await res.text().catch(() => '');
       lastErr = httpError(res.status, text);
-      // Optional parameters (reasoning settings, token limits, temperature) may be unsupported: retry with fewer.
       if (res.status === 400 && vi < variants.length - 1) { res = null; continue; }
       throw lastErr;
     }
-    if (!res || !res.ok) throw lastErr || new AppError(t('err_no_answer'));
+    if (!res || !res.ok) throw lastErr || appError('err_no_answer');
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
@@ -1909,7 +1981,7 @@
       return out;
     }
 
-    if (!res.body) throw new AppError(t('err_no_stream'));
+    if (!res.body) throw appError('err_no_stream');
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -1959,22 +2031,22 @@
       data = parseModelJson(out.content);
     } catch (_) {
       if (out.finish === 'length' && !out.content.trim()) {
-        throw new AppError(t('err_len_empty'), { retryable: true });
+        throw appError('err_len_empty', null, { retryable: true });
       }
       if (out.finish === 'length') {
-        throw new AppError(t('err_len_partial'), { raw: out.content, retryable: true });
+        throw appError('err_len_partial', null, { raw: out.content, retryable: true });
       }
       if (!out.finish) {
         // The stream ended without finish_reason: the connection almost certainly dropped.
-        throw new AppError(t('err_truncated'), { raw: out.content, retryable: true });
+        throw appError('err_truncated', null, { raw: out.content, retryable: true });
       }
-      throw new AppError(t('err_bad_json'), { raw: out.content });
+      throw appError('err_bad_json', null, { raw: out.content });
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new AppError(t('err_bad_shape'), { raw: out.content, retryable: true });
+      throw appError('err_bad_shape', null, { raw: out.content, retryable: true });
     }
     if (!Array.isArray(data.routes) || data.routes.length === 0) {
-      throw new AppError(t('err_no_routes'), { raw: out.content });
+      throw appError('err_no_routes', null, { raw: out.content });
     }
     return data;
   }
@@ -2002,6 +2074,7 @@
     if (state.busy) return;
     state.busy = true;
     state.lastNote = note;
+    state.lastError = null;
     setComposerBusy(true);
     els.landing.hidden = true;
     startThinking();
@@ -2029,8 +2102,9 @@
           await sleep(700);
           if (controller.signal.aborted) throw err;
           startThinking();
-          if (think && think.titleEl) {
-            think.titleEl.innerHTML = `${esc(t('think_retry'))}<span class="dots"><i>.</i><i>.</i><i>.</i></span>`;
+          if (think) {
+            think.titleKey = 'think_retry';
+            if (think.titleEl) think.titleEl.innerHTML = `${esc(t('think_retry'))}<span class="dots"><i>.</i><i>.</i><i>.</i></span>`;
           }
         }
       }
@@ -2059,7 +2133,8 @@
         else { els.results.innerHTML = ''; els.landing.hidden = false; }
         toast(t('toast_stopped'));
       } else {
-        renderError(err instanceof AppError ? err.message : friendlyError(err), err && err.raw ? err.raw : '');
+        state.lastError = err;
+        renderError(errorText(err), err && err.raw ? err.raw : '');
       }
     } finally {
       if (state.abort === controller) state.abort = null;
@@ -2199,7 +2274,13 @@
     if (newScrollBox && prevScroll) newScrollBox.scrollTop = prevScroll;
   }
 
+  let modelsSeq = 0;
   async function loadModels() {
+    const seq = ++modelsSeq;
+    if (state.modelsAbort) {
+      try { state.modelsAbort.abort(); } catch (_) { /* ignore */ }
+      state.modelsAbort = null;
+    }
     if (!hasApiConfig()) {
       // Without Base URL and key the model list cannot load; wait until the user fills in settings.
       state.modelsLoading = false;
@@ -2217,32 +2298,49 @@
       state.models = cached.list;
     }
     state.modelsLoading = true;
+    state.modelsError = null;
     renderModelMenu();
     updateModelButton();
     updateSettingsStatus();
 
+    const ctrl = new AbortController();
+    state.modelsAbort = ctrl;
+    const timeoutId = setTimeout(() => { try { ctrl.abort(); } catch (_) { /* ignore */ } }, 15000);
     try {
       if (!P) throw new Error('providers.js is not loaded');
       const req = P.buildModelsRequest(provider, { baseUrl: settings.baseUrl, apiKey: settings.apiKey });
-      const res = await fetch(req.url, { headers: req.headers });
+      const res = await fetch(req.url, { headers: req.headers, signal: ctrl.signal });
+      if (seq !== modelsSeq) return;
       if (!res.ok) {
-        throw new Error(res.status === 401 || res.status === 403 ? t('mm_err_denied') : `HTTP ${res.status}`);
+        if (res.status === 401 || res.status === 403) throw appError('mm_err_denied');
+        if (res.status === 429) throw appError('err_429');
+        if (res.status >= 500) throw appError('err_5xx', { status: res.status });
+        throw appError('mm_err_http', { status: res.status });
       }
       const json = await res.json();
+      if (seq !== modelsSeq) return;
       const list = P.parseModels(provider, json, settings.apiKey);
-      if (!list.length) throw new Error(t('mm_err_empty'));
+      if (!list.length) throw appError('mm_err_empty');
       if (!list.some((m) => m.id === settings.model)) list.unshift({ id: settings.model, ctx: null });
       state.models = list;
       state.modelsError = null;
       lsSet(LS.models, { key: cacheKey, list, ts: Date.now() });
     } catch (e) {
-      state.modelsError = (e && e.message) || t('mm_err_net');
+      if (seq !== modelsSeq) return;
+      if (e && e.name === 'AbortError') state.modelsError = t('mm_err_timeout');
+      else if (e instanceof AppError) state.modelsError = e.message;
+      else if (e instanceof TypeError || /Failed to fetch|NetworkError|Load failed|fetch failed/i.test(String(e && e.message))) state.modelsError = t('mm_err_net');
+      else state.modelsError = (e && e.message) || t('mm_err_net');
       if (!state.models.length) state.models = [{ id: settings.model, ctx: null }];
     } finally {
-      state.modelsLoading = false;
-      renderModelMenu();
-      updateModelButton();
-      updateSettingsStatus();
+      clearTimeout(timeoutId);
+      if (seq === modelsSeq) {
+        state.modelsLoading = false;
+        state.modelsAbort = null;
+        renderModelMenu();
+        updateModelButton();
+        updateSettingsStatus();
+      }
     }
   }
 
@@ -2382,7 +2480,7 @@
       fitAmountInput();
       scheduleDynamic();
     } else if (calc === 'amount') {
-      const v = num(t.value);
+      const v = parseInput(t.value);
       const ok = v != null && v >= 0;
       t.classList.toggle('is-invalid', !ok);
       fitAmountInput();
@@ -2395,7 +2493,7 @@
       const p = resolveParam(t.dataset.param);
       if (!p) return;
       t.style.width = 'min(calc(' + Math.max(3, Math.min(22, t.value.length)) + 'ch + 26px), 100%)';
-      const v = num(t.value);
+      const v = parseInput(t.value);
       const ok = paramValid(p.field, v);
       t.classList.toggle('is-invalid', !ok);
       if (!ok) return;
@@ -2408,7 +2506,7 @@
     const t = e.target;
     if (!t || !t.dataset || !state.scenario || !SC) return;
     if (t.dataset.calc === 'amount') {
-      const v = num(t.value);
+      const v = parseInput(t.value);
       const cur = state.scenario.mode === 'receive' ? state.scenario.targetAmount : state.scenario.startAmount;
       if (v == null || v < 0) {
         t.value = fmtInput(Math.max(0, num(cur) ?? 0));
@@ -2421,7 +2519,7 @@
     } else if (t.dataset.param) {
       const p = resolveParam(t.dataset.param);
       if (!p) return;
-      const v = num(t.value);
+      const v = parseInput(t.value);
       const ok = paramValid(p.field, v);
       t.classList.toggle('is-invalid', !ok);
       const val = ok ? v : p.op[p.field];
@@ -2488,8 +2586,10 @@
     updateSettingsStatus();
     setComposerBusy(state.busy);
     renderHistory();
-    // Redraw the current result in the new language (the scenario calculation is kept).
-    if (!state.busy && state.current) showCurrent();
+    // Redraw the current result, error or thinking card in the new language (the calculation is kept).
+    if (state.busy) refreshThinkingLabels();
+    else if (state.current) showCurrent();
+    else if (state.lastError) renderError(errorText(state.lastError), state.lastError.raw || '');
   }
 
   // ---------------------------------------------------------------------------

@@ -51,14 +51,12 @@
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
       };
-      const body = { model, max_tokens: 8192, system, messages: [{ role: 'user', content: note }], stream: true };
+      const body = { model, max_tokens: 4096, system, messages: [{ role: 'user', content: note }], stream: true };
       if (variant === 'requested' && level !== 'off') {
         const budget = { low: 2048, medium: 6144, high: 12288 }[level] || 2048;
         body.thinking = { type: 'enabled', budget_tokens: budget };
         body.max_tokens = budget + 6144;
-      } else if (variant === 'minimal') {
-        body.max_tokens = 4096;
-      } else {
+      } else if (variant !== 'minimal') {
         body.temperature = 0.1;
       }
       return { url, headers, body };
@@ -89,8 +87,10 @@
       const url = `${base}/responses`;
       const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
       const body = { model, instructions: system, input: note, stream: true };
-      if (variant !== 'minimal') body.max_output_tokens = maxTokens;
-      if (variant === 'requested') body.reasoning = { effort: level === 'off' ? 'none' : level };
+      if (variant === 'requested') {
+        body.max_output_tokens = maxTokens;
+        body.reasoning = { effort: level === 'off' ? 'none' : level };
+      }
       return { url, headers, body };
     }
 
@@ -102,12 +102,14 @@
       { role: 'user', content: note },
     ];
     const body = { model, messages, stream: true };
-    if (variant !== 'minimal') {
+    if (variant === 'requested') {
       body.temperature = 0.1;
       body.stream_options = { include_usage: true };
       body.max_tokens = maxTokens;
+      body.reasoning_effort = level === 'off' ? 'none' : level;
+    } else if (variant === 'plain') {
+      body.stream_options = { include_usage: true };
     }
-    if (variant === 'requested') body.reasoning_effort = level === 'off' ? 'none' : level;
     return { url, headers, body };
   }
 
@@ -143,6 +145,8 @@
         if (!m || typeof m.name !== 'string') continue;
         const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : null;
         if (methods && !methods.includes('generateContent')) continue;
+        // Chat-only list: skip embeddings, image, speech and live-audio models.
+        if (/embedding|imagen|image|tts|audio|live|robotics/i.test(m.name)) continue;
         push(m.name.replace(/^models\//, ''), m.inputTokenLimit);
       }
       return out;
@@ -154,8 +158,8 @@
       const mode = String(m.mode || '').toLowerCase();
       if (mode === 'audio_transcription' || mode === 'audio_speech' || mode === 'audio') continue;
       if (provider === 'openai' && mode === 'responses') continue;
-      // Chat-only lists: skip embeddings, images, audio, moderation and other non-chat models.
-      if (/embedding|dall-e|whisper|tts|stt|moderation|image|audio|realtime|transcribe|sora|search|omni/i.test(m.id)) continue;
+      // Chat-only lists: skip embeddings, images, audio, moderation, legacy completions and other non-chat models.
+      if (/embedding|dall-e|whisper|tts|stt|moderation|image|audio|realtime|transcribe|sora|search|omni|instruct|davinci|babbage|curie/i.test(m.id)) continue;
       const ctx = m.max_input_tokens || m.context_length || m.context_window || null;
       push(m.id, ctx);
     }
